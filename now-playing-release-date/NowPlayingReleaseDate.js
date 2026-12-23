@@ -278,6 +278,50 @@ function formatReleaseDate(releaseDate, formatPattern, dateSep) {
     return tokens.join(sep);
 }
 
+// Recent Spotify versions use hashed class names, so locate the track info
+// through the widget's data-testid and the album/artist links instead.
+function findTrackInfoRows() {
+    const widget = document.querySelector('[data-testid="now-playing-widget"], .main-nowPlayingWidget-nowPlaying');
+    if (!widget) return null;
+
+    const textLink = (selector) => [...widget.querySelectorAll(selector)].find(a => a.textContent.trim());
+    const title = textLink('a[href^="/album/"], a[href^="/track/"]');
+    const artist = textLink('a[href^="/artist/"]');
+    if (!title || !artist) return null;
+
+    let info = title.parentElement;
+    while (info && !info.contains(artist)) info = info.parentElement;
+    if (!info) return null;
+
+    const rowOf = (element) => [...info.children].find(child => child.contains(element));
+    return { info, title: rowOf(title), artist: rowOf(artist) };
+}
+
+function findContainer() {
+    const position = storageGet('position');
+    const classMatch = position ? document.querySelector(position) : null;
+    if (classMatch) return classMatch;
+
+    const rows = findTrackInfoRows();
+    if (rows) {
+        if (position === positions[0].value) return rows.artist;
+        if (position === positions[2].value) return rows.info.lastElementChild;
+        return rows.title;
+    }
+
+    const fallbackSelectors = [
+        '.main-nowPlayingWidget-nowPlaying .main-trackInfo-name',
+        '.main-nowPlayingWidget-nowPlaying .main-trackInfo-artists',
+        '.main-trackInfo-name',
+        '.main-trackInfo-container [class*="name"]',
+    ];
+    for (const selector of fallbackSelectors) {
+        const element = document.querySelector(selector);
+        if (element) return element;
+    }
+    return null;
+}
+
 function createDivElement(id) {
     const divElement = document.createElement("div");
     if (id) divElement.id = id;
@@ -399,6 +443,15 @@ async function releaseDateCSS() {
             gap: 4px;
             white-space: nowrap;
         }
+        [data-nprd-row] {
+            display: flex;
+            align-items: baseline;
+            gap: 4px;
+            white-space: nowrap;
+        }
+        [data-nprd-row] > :not(#nprd-releaseDate) {
+            min-width: 0;
+        }
         #nprd-releaseDate {
             display: inline-flex;
             align-items: baseline;
@@ -426,7 +479,7 @@ async function releaseDateCSS() {
     return ReleaseDateStyle;
 }
 
-function createReleaseDateElement(separatorText, formattedReleaseDate, album, releaseDate) {
+function createReleaseDateElement(separatorText, formattedReleaseDate, album, releaseDate, container) {
     const releaseDateElement = createDivElement('nprd-releaseDate');
 
     const bracketsMap = {
@@ -450,8 +503,7 @@ function createReleaseDateElement(separatorText, formattedReleaseDate, album, re
     const dateElement = createAnchorElement(displayText);
     releaseDateElement.appendChild(dateElement);
 
-    const position = storageGet('position');
-    const targetedElement = position ? document.querySelector(position + ' a') : null;
+    const targetedElement = container?.querySelector('a');
     if (targetedElement) {
         const targetedStyles = window.getComputedStyle(targetedElement);
         setElementStyles(releaseDateElement, targetedStyles);
@@ -697,29 +749,15 @@ async function displayReleaseDate() {
             return;
         }
 
-        const releaseDateElement = createReleaseDateElement(storageGet('separator') ?? '•', formattedReleaseDate, album, releaseDate);
-        const selector = storageGet('position');
-        const container = selector ? document.querySelector(selector) : null;
-
-        if (container) {
-            container.appendChild(releaseDateElement);
-        } else {
-            console.warn('[NPRD] Failed to find container for selector:', selector);
-            const fallbackSelectors = [
-                '.main-nowPlayingWidget-nowPlaying .main-trackInfo-name',
-                '.main-nowPlayingWidget-nowPlaying .main-trackInfo-artists',
-                '.main-trackInfo-name',
-                '.main-trackInfo-container [class*="name"]',
-            ];
-
-            for (const fallbackSelector of fallbackSelectors) {
-                const fallbackContainer = document.querySelector(fallbackSelector);
-                if (fallbackContainer) {
-                    fallbackContainer.appendChild(releaseDateElement);
-                    break;
-                }
-            }
+        const container = findContainer();
+        if (!container) {
+            console.warn('[NPRD] Failed to find a container for the release date');
+            return;
         }
+
+        const releaseDateElement = createReleaseDateElement(storageGet('separator') ?? '•', formattedReleaseDate, album, releaseDate, container);
+        container.setAttribute('data-nprd-row', '');
+        container.appendChild(releaseDateElement);
     } catch (error) {
         console.error('[NPRD] Error displaying release date:', error);
     } finally {
@@ -745,18 +783,7 @@ async function initializeRD() {
             }, 50);
         });
 
-        const needsReleaseDate = () => {
-            if (document.getElementById('nprd-releaseDate')) return false;
-            const primary = storageGet('position');
-            if (primary && document.querySelector(primary)) return true;
-            const fallbacks = [
-                '.main-nowPlayingWidget-nowPlaying .main-trackInfo-name',
-                '.main-nowPlayingWidget-nowPlaying .main-trackInfo-artists',
-                '.main-trackInfo-name',
-                '.main-trackInfo-container [class*="name"]',
-            ];
-            return fallbacks.some(sel => document.querySelector(sel));
-        };
+        const needsReleaseDate = () => !document.getElementById('nprd-releaseDate') && !!findContainer();
         const domWatcher = new MutationObserver(() => {
             if (needsReleaseDate() && !isDisplaying) {
                 clearTimeout(rdDomWatcherTimer);
